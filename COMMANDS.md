@@ -212,6 +212,8 @@ trajectory FAILED 31/31 personas deviate (agent v1, golden acme_full.yaml)
 ```
 The first block is the v3 line; the second is the first four lines and the last line of the v1 run. Exit codes: 0 all good, 1 some caller deviates, 2 bad arguments or golden file.
 
+Reading a failure line: `turn 1` is the transcript message the tool call was made with (0 is the caller's opening line, so the agent's first reply is turn 1). `turn -` means a required tool was never called, so there is no call to point at. `(call 0)` is the position of the offending call in the agent's tool calls, counting from 0. Without `--golden` it reads `evals/golden/acme_full.yaml`.
+
 Flags: `--set`, `--backend`, `--repeats`, `--yes`, `--golden PATH`. `--agent` takes v1, v2 or v3 (not `id=label=module:function`); use `--golden PATH` to change the expectations.
 
 The golden file (`evals/golden/acme_full.yaml`) has one entry per caller id:
