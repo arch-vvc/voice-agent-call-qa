@@ -1,0 +1,39 @@
+name: trajectory-gate
+
+on:
+  pull_request:
+    paths:
+      - "evals/**"
+      - "callqa/**"
+      - ".github/workflows/trajectory-gate.yml"
+      - "requirements.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trajectory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      # The gate: the good agent (v3) must make the right tool calls in the right order for all 31 callers.
+      - name: Gate, v3 must pass
+        working-directory: .
+        run: python -m callqa trajectory --agent v3 --set full --backend offline
+      # Negative control: the planted bad agent (v1) must fail with exactly exit 1, so a crash or bad flag does not count.
+      - name: Negative control, v1 must fail
+        working-directory: .
+        run: |
+          rc=0
+          python -m callqa trajectory --agent v1 --set full --backend offline || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "expected exit 1 from the planted bad agent, got $rc"
+            exit 1
+          fi

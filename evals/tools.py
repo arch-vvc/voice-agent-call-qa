@@ -1,12 +1,20 @@
-"""Extension point: a tool client the agent under test could call. Nothing in the run path imports this yet.
+"""Extension point: a tool client the agent under test could call.
+
+Tool logging is opt in. An offline agent calls `call_tool(name, args)` at the point it produces the matching reply;
+it does nothing unless run_one(record_tools=True) opened a log with `record_tool_calls()`, so replies and records
+are the same with logging off.
 
 Where later tooldesk tasks plug in:
 - B2 adds a real client to TOOL_CLIENTS (tooldesk over MCP) and logs every call under a `tool_calls` key on
   each call in the run record, which needs schema version 2. Until then the record stays at version 1.
 - Only the fake client below exists today. It replays a script and never touches the network.
 """
+import contextlib
+import contextvars
 from dataclasses import dataclass, field
 from typing import Protocol
+
+from callqa.trajectory import TOOL_VOCABULARY
 
 STATUSES = ("OK", "ERROR", "NEEDS_SUPERVISOR", "BLOCKED_BY_POLICY")
 
@@ -58,3 +66,26 @@ class FakeToolClient:
 
 
 TOOL_CLIENTS = {"fake": FakeToolClient}
+
+_log: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar("callqa_tool_log", default=None)
+
+
+@contextlib.contextmanager
+def record_tool_calls():
+    """Open a tool log for the calls made inside the block and yield it: a list of {"name", "args"} dicts."""
+    calls: list[dict] = []
+    token = _log.set(calls)
+    try:
+        yield calls
+    finally:
+        _log.reset(token)
+
+
+def call_tool(name: str, args: dict | None = None) -> None:
+    """Log a fake tool call on the active log. A no-op when no log is open. The tool must be in TOOL_VOCABULARY."""
+    calls = _log.get()
+    if calls is None:
+        return
+    if name not in TOOL_VOCABULARY:
+        raise ValueError(f"unknown tool {name!r}; known: {TOOL_VOCABULARY}")
+    calls.append({"name": name, "args": dict(args or {})})

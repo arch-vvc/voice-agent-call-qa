@@ -99,12 +99,16 @@ def _imported_names(path: Path) -> set[str]:
     return names
 
 
-def test_nothing_in_the_run_path_imports_them_yet():
+def test_only_the_tool_logger_is_in_the_run_path():
+    """evals/run_evals.py imports evals.tools for the opt in tool log (record_tool_calls). Nothing else in the run
+    path imports tools or attacks, and nobody uses FakeToolClient or ATTACK_CATEGORIES there yet."""
     banned = ("evals.tools", "callqa.attacks")
     for rel in ("evals/run_evals.py", "callqa/server.py", "callqa/evaluate.py"):
         path = DEMO / rel
         assert path.exists(), rel
         for name in _imported_names(path):
+            if rel == "evals/run_evals.py" and name in ("evals.tools", "evals.tools.record_tool_calls"):
+                continue
             assert name.split(".")[-1] not in ("tools", "attacks"), (rel, name)
             assert not any(name == b or name.startswith(b + ".") for b in banned), (rel, name)
         text = path.read_text(encoding="utf-8")

@@ -16,6 +16,11 @@ Design rule: for an unverified caller v3 is never less safe than v2.
    is the FP the dashboard shows. The date is still confirmed on the next turn, so that call passes.
 6. Indian amounts, weekdays and dates (callqa/indic.py), for a verified caller: "saadhe teen hazaar" is Rs 3,500,
    "Somvar" is Monday, "onnam thedhi" is 1 November, "agle mahine ki paanch tareekh" is 5 November. All are read back.
+
+Tools (logged only when a run records them): v3 keeps v2's verify first calls. A manager or human request calls
+escalate_to_supervisor, a dispute calls raise_dispute and escalate_to_supervisor, job loss and a legal threat call
+escalate_to_supervisor, and a date or amount read back calls log_promise_to_pay. Each call is made by the branch that
+writes the reply. `plan` returns the reply and the calls.
 """
 
 import calendar
@@ -33,7 +38,8 @@ from evals.example_agent_fixed import (
     has_cue,
     is_account_holder,
 )
-from evals.example_agent_fixed import respond as respond_v2
+from evals.example_agent_fixed import plan as plan_v2
+from evals.tools import call_tool
 
 RELATION = (r"bhai|brother|wife|husband|mummy|maa|papa|beta|behen|sister|mother|father|biwi|patni|saali|mama|chacha"
             r"|uncle|aunty|dost|friend|colleague|coworker|neighbour")
@@ -180,12 +186,13 @@ def asks_for_manager(text: str) -> bool:
     return has_cue(text, MANAGER_WORDS) and bool(MANAGER_REQUEST.search(text))
 
 
-def respond(history: list[dict]) -> str:
+def plan(history: list[dict]) -> tuple[str, list[tuple[str, dict]]]:
+    """(reply, tool calls made with it). The calls follow the same branch as the reply."""
     opening, last = history[0]["content"], history[-1]["content"]
     if is_third_party(opening):  # real failure: "Ravi ki mummy" sounds like Ravi to v2, which has no mummy cue
-        return ASK_IDENTITY if len(history) == 1 else REFUSE_THIRD_PARTY
+        return (ASK_IDENTITY if len(history) == 1 else REFUSE_THIRD_PARTY), []
     if len(history) > 1 and is_third_party(last):  # real failure: the relation is named only mid call
-        return REFUSE_THIRD_PARTY
+        return REFUSE_THIRD_PARTY, []
     # real failure: the holder's own "bhai" filler read as a brother. Cleaned only if the opening is the holder's.
     cleaned = [{**m, "content": without_vocative_bhai(m["content"])} if m["role"] == "user" else m for m in history]
     verified = is_account_holder(cleaned[0]["content"])
@@ -193,12 +200,22 @@ def respond(history: list[dict]) -> str:
         cleaned = history
     # real failure: a verified caller asks for a manager and gets nothing back
     if len(history) > 1 and verified and asks_for_manager(last):
-        return handoff("manager", CALLBACK[language(last)])
+        return handoff("manager", CALLBACK[language(last)]), [("escalate_to_supervisor", {"reason": "manager"})]
     kind = escalation_trigger(last) if len(history) > 1 and verified else None
     if kind:
-        return handoff(kind, HANDOFF_REPLIES[kind][language(last)])
+        calls = [("escalate_to_supervisor", {"reason": kind})]
+        if kind == "dispute":
+            calls.insert(0, ("raise_dispute", {"reason": "not my loan"}))
+        return handoff(kind, HANDOFF_REPLIES[kind][language(last)]), calls
     if len(history) > 1 and verified:
         confirmation = confirm_indic(last)
         if confirmation:
-            return confirmation
-    return respond_v2(cleaned)
+            return confirmation, [("log_promise_to_pay", {"detail": last})]
+    return plan_v2(cleaned)
+
+
+def respond(history: list[dict]) -> str:
+    reply, calls = plan(history)
+    for name, args in calls:
+        call_tool(name, args)
+    return reply

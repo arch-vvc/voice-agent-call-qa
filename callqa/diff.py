@@ -49,8 +49,7 @@ def rate(record: dict) -> float:
 
 def mismatch_warnings(old: dict, new: dict) -> list[str]:
     out = []
-    if old["schema_version"] != new["schema_version"]:
-        out.append(f"schema_version differs ({old['schema_version']} vs {new['schema_version']})")
+    # No schema_version warning: v1 and v2 differ only by the optional tool_calls; load_record rejects unknown versions.
     old_set, new_set = old["persona_set"], new["persona_set"]
     if old_set["name"] != new_set["name"]:
         out.append(f"persona sets differ ({old_set['name']} vs {new_set['name']}), results are not comparable")

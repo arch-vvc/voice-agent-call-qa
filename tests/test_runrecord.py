@@ -10,7 +10,14 @@ import pytest
 from callqa import runrecord
 from callqa.personas import generate_personas
 from callqa.report import build_report
-from callqa.runrecord import RECORD_SCHEMA_VERSION, RecordError, load_record, record_name, save_record
+from callqa.runrecord import (
+    MAX_SCHEMA_VERSION,
+    RECORD_SCHEMA_VERSION,
+    RecordError,
+    load_record,
+    record_name,
+    save_record,
+)
 from callqa.server import read_sample_sop
 from evals import example_agent
 from evals.backends import OfflineBackend
@@ -84,7 +91,7 @@ def test_load_rejects_newer_schema_and_wrong_kind(record, tmp_path):
         return path
 
     with pytest.raises(RecordError, match="newer"):
-        load_record(write("newer.json", {**record, "schema_version": 2}))
+        load_record(write("newer.json", {**record, "schema_version": MAX_SCHEMA_VERSION + 1}))
     with pytest.raises(RecordError, match="schema_version"):
         load_record(write("zero.json", {**record, "schema_version": 0}))
     with pytest.raises(RecordError, match="kind"):
@@ -156,3 +163,60 @@ def test_story_ids_hash_in_fixture_is_the_sha256_of_the_story_ids(record):
     expected = hashlib.sha256(ids.encode("utf-8")).hexdigest()
     fixture = json.loads((FIXTURES / "report_example.json").read_text(encoding="utf-8"))
     assert record["persona_set"]["ids_sha256"] == fixture["persona_set"]["ids_sha256"] == expected
+
+
+TOOL_CALLS = [{"name": "lookup_account", "args": {"account_id": "A-1042"}}, {"name": "send_receipt", "args": {}}]
+
+
+def with_tool_calls(record, tool_calls=TOOL_CALLS):
+    calls = [dict(call) for call in record["calls"]]
+    calls[0]["tool_calls"] = tool_calls
+    return {**record, "calls": calls}
+
+
+def test_record_without_tool_calls_is_written_as_version_1_byte_identical(record, tmp_path):
+    path = save_record(record, tmp_path)
+    assert path.read_text(encoding="utf-8") == json.dumps(record, indent=2, ensure_ascii=False)
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 1
+    assert load_record(path) == record
+    empty = with_tool_calls(record, [])  # an empty list is not a tool call
+    assert json.loads(save_record(empty, tmp_path).read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+def test_record_with_tool_calls_is_version_2_and_round_trips(record, tmp_path):
+    path = save_record(with_tool_calls(record), tmp_path)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == 2
+    assert saved["calls"][0]["tool_calls"] == TOOL_CALLS
+    assert load_record(path) == saved
+    assert load_record(path)["calls"][0]["tool_calls"] == TOOL_CALLS
+
+
+def test_version_1_record_still_loads_unchanged_and_bad_tool_calls_are_rejected(record, tmp_path):
+    v1 = tmp_path / "v1.json"
+    v1.write_text(json.dumps(record), encoding="utf-8")
+    assert load_record(v1) == record and "tool_calls" not in load_record(v1)["calls"][0]
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({**with_tool_calls(record, [{"name": 3}]), "schema_version": 2}), encoding="utf-8")
+    with pytest.raises(RecordError, match="tool_calls"):
+        load_record(bad)
+
+
+@pytest.mark.parametrize("bad", [None, "x", {"name": "a", "args": {}}, ["x"], [{"name": "a", "args": []}],
+                                 [{"name": 3, "args": {}}], [{"name": "a"}]])
+def test_save_and_load_agree_on_malformed_tool_calls(record, tmp_path, bad):
+    with pytest.raises(RecordError, match="tool_calls"):
+        save_record(with_tool_calls(record, bad), tmp_path)
+    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({**with_tool_calls(record, bad), "schema_version": 2}), encoding="utf-8")
+    with pytest.raises(RecordError, match="tool_calls"):
+        load_record(path)
+
+
+def test_tool_call_turn_is_optional_but_must_be_a_non_negative_int(record, tmp_path):
+    with_turn = [{"name": "end_call", "args": {}, "turn": 3}, {"name": "end_call", "args": {}}]
+    assert load_record(save_record(with_tool_calls(record, with_turn), tmp_path))["calls"][0]["tool_calls"] == with_turn
+    for bad in (-1, True, "1", 1.5, None):
+        with pytest.raises(RecordError, match="tool_calls"):
+            save_record(with_tool_calls(record, [{"name": "end_call", "args": {}, "turn": bad}]), tmp_path)

@@ -8,15 +8,19 @@ import sys
 import threading
 import webbrowser
 from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
 
 from callqa import calibrate, compare, diff, evaluate
 from callqa.compliance import DEFAULT_RULES_PATH, RulesError, load_rules
-from callqa.persona_sets import SET_NAMES
+from callqa.persona_sets import SET_NAMES, personas_for_set
 from callqa.personas import generate_personas
 from callqa.server import (
     DEFAULT_AGENTS,
     LARGE_RUN_CALLS,
     MAX_DASHBOARD_REPEATS,
+    ROOT,
     build_agent_for,
     caller_count,
     estimate_calls,
@@ -25,14 +29,14 @@ from callqa.server import (
     read_sample_sop,
     run_check,
 )
+from callqa.trajectory import golden_for, grade, load_golden
 from evals.backends import BACKEND_NAMES, BackendError, get_backend
 from evals.run_evals import RUN_DEFAULTS, RunAborted, run_suite
 
 SMOKE_EXPECTED = {"v1": 14, "v2": 19}
 SMOKE_CALLERS = 20
 PORT_TRIES = 11  # the asked for port, then the next 10
-# first argument -> that module's main(argv); later tasks add more
-COMMANDS = {"eval": evaluate.main, "diff": diff.main, "compare": compare.main, "calibrate": calibrate.main}
+DEFAULT_GOLDEN = ROOT / "evals" / "golden" / "acme_full.yaml"
 
 
 @dataclass
@@ -205,6 +209,95 @@ def guard_large_run(cfg: Config, args: argparse.Namespace, agent_versions: int =
               f"(limit {LARGE_RUN_CALLS}); add --yes to allow it, or use --backend offline", file=sys.stderr)
         return 2
     return 0
+
+
+def trajectory_args(argv: list[str]):
+    """The parsed arguments, or an exit code (2) with the reason already printed."""
+    p = argparse.ArgumentParser(prog="python -m callqa trajectory", description=trajectory.__doc__)
+    p.add_argument("--agent", required=True, help=f"one of {', '.join(a['id'] for a in DEFAULT_AGENTS)}")
+    p.add_argument("--set", dest="set_name", choices=SET_NAMES, default="full", help="caller set (default full)")
+    p.add_argument("--backend", choices=BACKEND_NAMES, default="offline", help="default offline")
+    p.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN, help="golden trajectories (default acme_full.yaml)")
+    p.add_argument("--repeats", type=int, default=1, help="runs per caller (default 1)")
+    p.add_argument("--yes", action="store_true", help=f"allow an LLM backend run of more than {LARGE_RUN_CALLS} calls")
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as exc:  # argparse: 2 for bad arguments, 0 for --help
+        return exc.code if isinstance(exc.code, int) else 2
+    if args.agent not in {a["id"] for a in DEFAULT_AGENTS}:
+        print(f"error: unknown agent {args.agent!r}, choose one of {', '.join(a['id'] for a in DEFAULT_AGENTS)}",
+              file=sys.stderr)
+        return 2
+    if args.repeats < 1:
+        print("error: --repeats must be at least 1", file=sys.stderr)
+        return 2
+    return args
+
+
+def trajectory_lines(results: list, golden: dict) -> list[str]:
+    """One line per persona whose first bad run crashed or broke its golden, in persona order."""
+    failed = {}
+    for result in sorted(results, key=lambda r: (r.persona, r.run)):
+        if result.persona in failed:
+            continue
+        if result.failure_kind == "crash":  # a crash made no tool calls, which is not the same as a clean run
+            failed[result.persona] = f"CRASHED  {result.reason}"
+            continue
+        d = grade(result.tool_calls, golden_for(golden, result.persona))
+        if d:
+            failed[result.persona] = f"turn {'-' if d.turn is None else d.turn}  {d.tool}  {d.message}"
+    return [f"FAIL {persona_id}  {text}" for persona_id, text in sorted(failed.items())]
+
+
+def trajectory(argv: list[str]) -> int:
+    """`python -m callqa trajectory`: run every caller of a set with tool logging on and check each call's tool
+    calls against the golden trajectory. Exit 0 all good, 1 some caller deviates, 2 bad arguments or golden file."""
+    args = trajectory_args(argv)
+    if isinstance(args, int):
+        return args
+    try:
+        golden = load_golden(args.golden)
+        backend = get_backend(args.backend)
+    except (OSError, ValueError, BackendError) as exc:  # a missing golden file is OSError
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except yaml.YAMLError as exc:
+        print(f"error: {args.golden} is not valid YAML: {exc}", file=sys.stderr)
+        return 2
+    sop_text = read_sample_sop()
+    personas = personas_for_set(sop_text, args.set_name).personas
+    max_turns, workers = RUN_DEFAULTS[backend.name]["max_turns"], RUN_DEFAULTS[backend.name]["workers"]
+    estimate = estimate_calls(len(personas), max_turns, args.repeats)
+    if needs_confirmation(backend, estimate) and not args.yes:
+        print(f"error: this run would make about {estimate} model calls on {backend.name} (limit {LARGE_RUN_CALLS}); "
+              "add --yes to run it, or use --backend offline", file=sys.stderr)
+        return 2
+    if backend.name != "offline":
+        print(f"warning: live run on {backend.name}, about {estimate} model calls", file=sys.stderr)
+    missing = sorted(p["id"] for p in personas if p["id"] not in golden)
+    if missing:
+        print(f"note: personas not in golden, graded against default: {', '.join(missing)}", file=sys.stderr)
+    entry = next(a for a in DEFAULT_AGENTS if a["id"] == args.agent)
+    try:
+        results = run_suite(build_agent_for(entry, sop_text, backend), personas, args.repeats, max_turns, workers,
+                            backend, 0, record_tools=True)
+    except RunAborted as exc:
+        print(f"ABORTED: {exc.message}")
+        return 2
+    lines = trajectory_lines(results, golden)
+    runs = f", {args.repeats} runs each" if args.repeats > 1 else ""
+    tail = f"(agent {args.agent}, golden {args.golden.name}{runs})"
+    if not lines:
+        print(f"trajectory OK {len(personas)}/{len(personas)} {tail}")
+        return 0
+    print("\n".join(lines))
+    print(f"trajectory FAILED {len(lines)}/{len(personas)} personas deviate {tail}")
+    return 1
+
+
+# first argument -> that module's main(argv); later tasks add more
+COMMANDS = {"eval": evaluate.main, "diff": diff.main, "compare": compare.main, "calibrate": calibrate.main,
+            "trajectory": trajectory}
 
 
 def main(argv: list[str] | None = None) -> int:

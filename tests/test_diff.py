@@ -161,6 +161,18 @@ def test_mismatch_prints_warning_lines(capsys, tmp_path):
     assert any(line.startswith("pass^1 100% (1/1) -> pass^3 100% (1/1)") for line in lines)
 
 
+def test_v1_against_v2_record_has_no_schema_warning_and_gate_is_unchanged(capsys, tmp_path):
+    calls = {"a": True, "b": False}
+    old = write(tmp_path, "old", make_record("v1", calls))
+    new_record = make_record("v2", {"a": True, "b": True}, schema_version=2)
+    new_record["calls"][0]["tool_calls"] = [{"name": "lookup", "args": {"id": "A-1"}}]
+    new = write(tmp_path, "new", new_record)
+    code, lines, _ = run_diff(capsys, old, new, "--gate")
+    assert code == 0 and not any("schema_version" in line for line in lines)
+    code, lines, _ = run_diff(capsys, new, old, "--gate")  # b passed in v2 and fails in v1
+    assert code == 1 and not any("schema_version" in line for line in lines)
+
+
 def test_bad_record_exits_2(capsys, tmp_path):
     good = write(tmp_path, "good", make_record("v1", {"a": True}))
     wrong_kind = write(tmp_path, "kind", make_record("v1", {"a": True}, kind="report"))
