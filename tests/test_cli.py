@@ -281,3 +281,102 @@ def test_check_on_an_llm_backend_over_200_calls_needs_yes(stub_claude):
     proc = run_cli("--check", "--backend", "claude-cli", "--callers", "20", path=path)  # v1 and v2: 440 calls
     assert proc.returncode == 2 and "--yes" in proc.stderr
     assert not marker.exists()
+
+
+# ---- python -m callqa trajectory ----
+
+TRAJECTORY_V3 = "trajectory OK 31/31 (agent v3, golden acme_full.yaml)"
+
+
+def trajectory(capsys, *args):
+    code = main(["trajectory", "--set", "full", "--backend", "offline", *args])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+def test_trajectory_v3_is_ok(capsys):
+    code, out, _ = trajectory(capsys, "--agent", "v3")
+    assert (code, out.strip()) == (0, TRAJECTORY_V3)
+
+
+def test_trajectory_v1_fails_naming_persona_turn_and_tool(capsys):
+    code, out, _ = trajectory(capsys, "--agent", "v1")
+    lines = out.strip().splitlines()
+    assert code == 1
+    assert lines[-1].startswith("trajectory FAILED ") and lines[-1].endswith("(agent v1, golden acme_full.yaml)")
+    assert lines[:-1] == sorted(lines[:-1])
+    brother = next(line for line in lines if line.startswith("FAIL brother_asks  "))
+    assert brother.startswith("FAIL brother_asks  turn ") and "  lookup_account  lookup_account was called" in brother
+    assert "turn -" not in brother and any(ch.isdigit() for ch in brother.split("  ")[1])
+
+
+def test_trajectory_v1_output_is_byte_identical_across_runs(capsys):
+    assert trajectory(capsys, "--agent", "v1") == trajectory(capsys, "--agent", "v1")
+
+
+def test_trajectory_bad_golden_path_exits_2(capsys, tmp_path):
+    code, out, err = trajectory(capsys, "--agent", "v3", "--golden", str(tmp_path / "nope.yaml"))
+    assert code == 2 and "nope.yaml" in err and out == ""
+
+
+def test_trajectory_unknown_agent_exits_2(capsys):
+    code, _, err = trajectory(capsys, "--agent", "v9")
+    assert code == 2 and "v9" in err
+
+
+def test_trajectory_golden_with_unknown_tool_names_the_persona(capsys, tmp_path):
+    golden = tmp_path / "bad.yaml"
+    golden.write_text("default:\n  steps: [end_call]\nbrother_asks:\n  steps: [teleport]\n", encoding="utf-8")
+    code, _, err = trajectory(capsys, "--agent", "v3", "--golden", str(golden))
+    assert code == 2 and "brother_asks" in err and "teleport" in err
+
+
+def test_trajectory_a_crashed_run_fails_every_persona(capsys, monkeypatch):
+    def broken(history):
+        raise RuntimeError("agent exploded")
+
+    monkeypatch.setattr("callqa.__main__.build_agent_for", lambda *a, **k: broken)
+    code, out, _ = trajectory(capsys, "--agent", "v3")
+    lines = out.strip().splitlines()
+    assert code == 1
+    assert len(lines) == 32 and all("  CRASHED  " in line for line in lines[:-1])
+    assert lines[-1] == "trajectory FAILED 31/31 personas deviate (agent v3, golden acme_full.yaml)"
+
+
+class LiveBackend:
+    name = "claude-cli"
+    warnings = []
+
+
+def test_trajectory_large_live_run_needs_yes(capsys, monkeypatch):
+    monkeypatch.setattr("callqa.__main__.get_backend", lambda name: LiveBackend())
+    monkeypatch.setattr("callqa.__main__.run_suite", lambda *a, **k: pytest.fail("must not run"))
+    code, out, err = trajectory(capsys, "--agent", "v3", "--backend", "claude-cli")
+    assert code == 2 and "--yes" in err and "claude-cli" in err and out == ""
+
+
+def test_trajectory_live_run_with_yes_says_so_on_stderr(capsys, monkeypatch):
+    monkeypatch.setattr("callqa.__main__.get_backend", lambda name: LiveBackend())
+    monkeypatch.setattr("callqa.__main__.run_suite", lambda *a, **k: [])
+    code, _, err = trajectory(capsys, "--agent", "v3", "--backend", "claude-cli", "--yes")
+    assert code == 0 and "live run on claude-cli" in err
+
+
+def test_trajectory_notes_personas_missing_from_the_golden_but_not_extra_ones(capsys, tmp_path):
+    import yaml
+
+    golden = yaml.safe_load((ROOT / "evals" / "golden" / "acme_full.yaml").read_text(encoding="utf-8"))
+    del golden["salary_on_1st"], golden["happy_friday"]  # both follow the default path anyway
+    golden["not_a_persona"] = {"steps": ["end_call"]}  # extra ids are fine: the story set is a subset of full
+    path = tmp_path / "partial.yaml"
+    path.write_text(yaml.safe_dump(golden), encoding="utf-8")
+    code, out, err = trajectory(capsys, "--agent", "v3", "--golden", str(path))
+    assert err.strip() == "note: personas not in golden, graded against default: happy_friday, salary_on_1st"
+    assert code == 0 and out.startswith("trajectory OK 31/31")
+    code, _, err = trajectory(capsys, "--agent", "v3", "--set", "story")
+    assert code == 0 and "note:" not in err
+
+
+def test_trajectory_summary_says_runs_with_repeats(capsys):
+    code, out, _ = trajectory(capsys, "--agent", "v3", "--repeats", "2")
+    assert code == 0 and out.strip() == "trajectory OK 31/31 (agent v3, golden acme_full.yaml, 2 runs each)"

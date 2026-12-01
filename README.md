@@ -27,6 +27,8 @@ python run.py --smoke                      # prints: SMOKE OK v1 70% (14/20) v2 
 python run.py --check --backend offline    # exit 0 when the before and after story holds
 ```
 
+Tool call gate (also runs in CI): see the [trajectory gate](COMMANDS.md#trajectory-the-tool-call-gate).
+
 ## The v1, v2, v3 story
 Three agent versions on a harder set: 31 callers, each run 3 times and scored as pass^3 (a caller passes only if all 3 runs pass).
 

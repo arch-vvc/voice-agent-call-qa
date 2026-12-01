@@ -13,8 +13,8 @@ Claude login (default), `anthropic` uses ANTHROPIC_API_KEY, `offline` makes no m
 Your agent is any function `respond(history) -> str`, where history is a list of
 {"role": "user" | "assistant", "content": str} messages, newest last.
 
-  python demos/call-qa/evals/run_evals.py --agent evals.example_agent:respond --runs 3
-  python demos/call-qa/evals/run_evals.py --agent app.agent:respond --offline   # no model calls
+  python evals/run_evals.py --agent evals.example_agent:respond --runs 3
+  python evals/run_evals.py --agent app.agent:respond --offline   # no model calls
 
 Works from any directory. Personas and results live next to this file, and the call QA folder is put
 on sys.path so `evals.example_agent` resolves.
@@ -24,6 +24,7 @@ on sys.path so `evals.example_agent` resolves.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
@@ -41,7 +42,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("pip install pyyaml")
 
-# Running `python demos/call-qa/evals/run_evals.py` puts evals/ on sys.path, not the call QA folder. Agents import
+# Running `python evals/run_evals.py` puts evals/ on sys.path, not the call QA folder. Agents import
 # `evals.backends`, so import it by that name here too, or BackendError would be two different classes.
 # Personas and results are found next to this file, so the command works from any directory.
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,7 @@ from callqa.indic import misheard_failure  # noqa: E402
 from callqa.metering import Meter, MeteredBackend, simulate_usage, use_meter  # noqa: E402
 from callqa.sop import parse_sop  # noqa: E402
 from evals.backends import ABORT_KINDS, BACKEND_NAMES, BackendError, LLMBackend, get_backend, model_for  # noqa: E402
+from evals.tools import record_tool_calls  # noqa: E402
 
 SIM_MODEL = model_for("caller")  # kept for old imports; the code below calls model_for() at call time
 JUDGE_MODEL = model_for("judge")
@@ -99,6 +101,7 @@ class RunResult:
     handoff_score: int | None = None  # out of 5, set when escalated (callqa/escalation.py)
     handoff_missing: list = field(default_factory=list)  # the note fields that are absent or too short
     compliance: list = field(default_factory=list)  # one result per rule that applied (callqa/compliance.py)
+    tool_calls: list = field(default_factory=list)  # [{"name", "args"}] the agent called, only with record_tools
 
 
 @dataclass
@@ -377,7 +380,8 @@ def variant_index(seed: int, repeat: int, count: int) -> int:
 
 
 def run_one(agent, persona: dict, run: int, max_turns: int, backend: LLMBackend, seed: int,
-            stop: threading.Event | None = None, agent_prompt: str = "", rules=None, sop=None) -> RunResult | None:
+            stop: threading.Event | None = None, agent_prompt: str = "", rules=None, sop=None,
+            record_tools: bool = False) -> RunResult | None:
     """Run one conversation. Returns None if `stop` was set. Raises BackendError for limit and auth errors.
 
     Usage and per turn latency go on the result: offline they are simulated from the finished transcript
@@ -386,7 +390,9 @@ def run_one(agent, persona: dict, run: int, max_turns: int, backend: LLMBackend,
 
     With `rules` (callqa/compliance.py) and the parsed `sop`, the deterministic rules run on every backend and the
     judge based rules on live ones; a critical failure fails a call that passed everything else (failure_kind
-    "compliance"). Without `rules` nothing changes."""
+    "compliance"). Without `rules` nothing changes.
+
+    With `record_tools` the agent's fake tool calls (evals/tools.py) are logged on `tool_calls`; off, nothing is."""
     random.seed(seed + run)
     start = time.time()
     offline = backend.name == "offline"
@@ -411,6 +417,7 @@ def run_one(agent, persona: dict, run: int, max_turns: int, backend: LLMBackend,
 
     def agent_turn() -> None:
         began = time.perf_counter()
+        logged = len(tool_log)
         reply = str(agent(list(history)))
         turn_ms.append(round((time.perf_counter() - began) * 1000, 1))
         spoken, note = split_handoff(reply)
@@ -418,8 +425,10 @@ def run_one(agent, persona: dict, run: int, max_turns: int, backend: LLMBackend,
         if note is not None:
             handoff[:] = [note]
         history.append({"role": "assistant", "content": spoken})
+        for call in tool_log[logged:]:  # the calls this agent turn made point at its message in the transcript
+            call["turn"] = len(history) - 1
 
-    with use_meter(meter):
+    with use_meter(meter), (record_tool_calls() if record_tools else contextlib.nullcontext([])) as tool_log:
         try:
             for _ in range(max_turns):
                 if stop is not None and stop.is_set():
@@ -482,11 +491,13 @@ def run_one(agent, persona: dict, run: int, max_turns: int, backend: LLMBackend,
             [m for v in verdicts for m in v.handoff_missing] if verdicts else None)
         extra.update(handoff_score=score, handoff_missing=missing)
     return RunResult(persona["id"], run, ok, reason, history, elapsed, turn, kind, notes, judge_split, seed, variant,
-                     handoff=note, escalated=escalated, compliance=checked, **extra)
+                     handoff=note, escalated=escalated, compliance=checked,
+                     tool_calls=tool_log, **extra)
 
 
 def run_suite(agent, personas: list[dict], runs: int, max_turns: int, workers: int, backend: LLMBackend, seed: int,
-              on_result=None, agent_prompt: str = "", rules=None, sop=None) -> list[RunResult]:
+              on_result=None, agent_prompt: str = "", rules=None, sop=None,
+              record_tools: bool = False) -> list[RunResult]:
     """Run every persona `runs` times and return the results in job order. Prints and writes nothing.
 
     on_result(result) is called once per finished conversation, from the calling thread. If the backend
@@ -499,7 +510,8 @@ def run_suite(agent, personas: list[dict], runs: int, max_turns: int, workers: i
         if stop.is_set():
             return None
         try:
-            return run_one(agent, job[0], job[1], max_turns, backend, seed, stop, agent_prompt, rules, sop)
+            return run_one(agent, job[0], job[1], max_turns, backend, seed, stop, agent_prompt, rules, sop,
+                           record_tools=record_tools)
         except BackendError as exc:  # run_one only raises these for limit and auth
             aborts.append(exc)
             stop.set()
