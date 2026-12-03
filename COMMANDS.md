@@ -212,7 +212,24 @@ trajectory FAILED 31/31 personas deviate (agent v1, golden acme_full.yaml)
 ```
 The first block is the v3 line; the second is the first four lines and the last line of the v1 run. Exit codes: 0 all good, 1 some caller deviates, 2 bad arguments or golden file.
 
+Reading a failure line: `turn 1` is the transcript message the tool call was made with (0 is the caller's opening line, so the agent's first reply is turn 1). `turn -` means a required tool was never called, so there is no call to point at. `(call 0)` is the position of the offending call in the agent's tool calls, counting from 0. Without `--golden` it reads `evals/golden/acme_full.yaml`.
+
 Flags: `--set`, `--backend`, `--repeats`, `--yes`, `--golden PATH`. `--agent` takes v1, v2 or v3 (not `id=label=module:function`); use `--golden PATH` to change the expectations.
+
+**Grade your own agent's log** with `--calls FILE`. No agent runs, so it takes only `--golden` besides.
+```bash
+python -m callqa trajectory --calls samples/tool_call_log_acme.json    # exit 1
+```
+```text
+FAIL ACM-1043  turn 1  lookup_account  lookup_account was called (call 0) without verify_identity before it.
+FAIL ACM-1044  turn 1  lookup_account  lookup_account was called (call 0) but the golden path forbids it.
+trajectory FAILED 2/4 calls deviate (log tool_call_log_acme.json, golden acme_full.yaml)
+```
+The file (the sample is synthetic) looks like this:
+```json
+{"calls": [{"id": "ACM-1045", "golden": "wants_manager", "tool_calls": [{"name": "verify_identity", "turn": 1}]}]}
+```
+`golden` picks the entry in the golden file (left out means `default`, and a note says how many). `turn` and `args` are optional, and args are not graded. A log it cannot read exits 2. A tool name outside the six listed at the top of the golden file also exits 2, as do unknown or repeated keys, so a typo cannot pass. An empty `tool_calls` list passes for callers who need no steps, so check your exporter records the calls.
 
 The golden file (`evals/golden/acme_full.yaml`) has one entry per caller id:
 - `steps`: tools that must appear in this order; `{any_order: [a, b]}` accepts either order.

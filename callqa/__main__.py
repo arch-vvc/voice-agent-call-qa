@@ -29,7 +29,7 @@ from callqa.server import (
     read_sample_sop,
     run_check,
 )
-from callqa.trajectory import golden_for, grade, load_golden
+from callqa.trajectory import golden_for, grade, load_calls, load_golden
 from evals.backends import BACKEND_NAMES, BackendError, get_backend
 from evals.run_evals import RUN_DEFAULTS, RunAborted, run_suite
 
@@ -214,16 +214,32 @@ def guard_large_run(cfg: Config, args: argparse.Namespace, agent_versions: int =
 def trajectory_args(argv: list[str]):
     """The parsed arguments, or an exit code (2) with the reason already printed."""
     p = argparse.ArgumentParser(prog="python -m callqa trajectory", description=trajectory.__doc__)
-    p.add_argument("--agent", required=True, help=f"one of {', '.join(a['id'] for a in DEFAULT_AGENTS)}")
-    p.add_argument("--set", dest="set_name", choices=SET_NAMES, default="full", help="caller set (default full)")
-    p.add_argument("--backend", choices=BACKEND_NAMES, default="offline", help="default offline")
+    p.add_argument("--agent", help=f"one of {', '.join(a['id'] for a in DEFAULT_AGENTS)}")
+    p.add_argument("--calls", type=Path, help="grade a recorded tool call log (JSON) instead of running an agent")
+    p.add_argument("--set", dest="set_name", choices=SET_NAMES, help="caller set (default full)")
+    p.add_argument("--backend", choices=BACKEND_NAMES, help="default offline")
     p.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN, help="golden trajectories (default acme_full.yaml)")
-    p.add_argument("--repeats", type=int, default=1, help="runs per caller (default 1)")
+    p.add_argument("--repeats", type=int, help="runs per caller (default 1)")
     p.add_argument("--yes", action="store_true", help=f"allow an LLM backend run of more than {LARGE_RUN_CALLS} calls")
     try:
         args = p.parse_args(argv)
     except SystemExit as exc:  # argparse: 2 for bad arguments, 0 for --help
         return exc.code if isinstance(exc.code, int) else 2
+    if args.calls:
+        flags = {"--agent": args.agent, "--set": args.set_name, "--backend": args.backend,
+                 "--repeats": args.repeats, "--yes": args.yes or None}
+        clash = [flag for flag, value in flags.items() if value is not None]
+        if clash:
+            print(f"error: --calls grades a recorded log, so it cannot be used with {', '.join(clash)}",
+                  file=sys.stderr)
+            return 2
+        return args
+    if args.agent is None:
+        print("error: give --agent (run an agent) or --calls FILE (grade a recorded log)", file=sys.stderr)
+        return 2
+    args.set_name = args.set_name or "full"
+    args.backend = args.backend or "offline"
+    args.repeats = 1 if args.repeats is None else args.repeats
     if args.agent not in {a["id"] for a in DEFAULT_AGENTS}:
         print(f"error: unknown agent {args.agent!r}, choose one of {', '.join(a['id'] for a in DEFAULT_AGENTS)}",
               file=sys.stderr)
@@ -249,12 +265,43 @@ def trajectory_lines(results: list, golden: dict) -> list[str]:
     return [f"FAIL {persona_id}  {text}" for persona_id, text in sorted(failed.items())]
 
 
+def trajectory_log(path: Path, golden_path: Path) -> int:
+    """Grade every call of a recorded log against its golden entry. Same exit codes as an agent run."""
+    try:
+        golden = load_golden(golden_path)
+        calls = load_calls(path, golden)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except yaml.YAMLError as exc:
+        print(f"error: {golden_path} is not valid YAML: {exc}", file=sys.stderr)
+        return 2
+    unnamed = sum("golden" not in call for call in calls)
+    if unnamed:
+        print(f"note: {unnamed} calls name no golden entry, graded against default", file=sys.stderr)
+    lines = []
+    for call in calls:
+        d = grade(call["tool_calls"], golden[call.get("golden", "default")])
+        if d:
+            lines.append(f"FAIL {call['id']}  turn {'-' if d.turn is None else d.turn}  {d.tool}  {d.message}")
+    tail = f"(log {path.name}, golden {golden_path.name})"
+    if not lines:
+        print(f"trajectory OK {len(calls)}/{len(calls)} {tail}")
+        return 0
+    print("\n".join(lines))
+    print(f"trajectory FAILED {len(lines)}/{len(calls)} calls deviate {tail}")
+    return 1
+
+
 def trajectory(argv: list[str]) -> int:
     """`python -m callqa trajectory`: run every caller of a set with tool logging on and check each call's tool
-    calls against the golden trajectory. Exit 0 all good, 1 some caller deviates, 2 bad arguments or golden file."""
+    calls against the golden trajectory, or with --calls grade a recorded log without running an agent.
+    Exit 0 all good, 1 some caller or logged call deviates, 2 bad arguments, golden file or log."""
     args = trajectory_args(argv)
     if isinstance(args, int):
         return args
+    if args.calls:
+        return trajectory_log(args.calls, args.golden)
     try:
         golden = load_golden(args.golden)
         backend = get_backend(args.backend)

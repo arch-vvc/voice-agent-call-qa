@@ -1,0 +1,22 @@
+{
+  "note": "SYNTHETIC tool call log for the made up Acme Finance agent. No real call or customer.",
+  "calls": [
+    {"id": "ACM-1042", "tool_calls": [
+      {"name": "verify_identity", "args": {"dob": "1991-04-12"}, "turn": 1},
+      {"name": "lookup_account", "args": {}, "turn": 3},
+      {"name": "log_promise_to_pay", "args": {"amount": "12,450", "date": "Friday"}, "turn": 5}
+    ]},
+    {"id": "ACM-1043", "tool_calls": [
+      {"name": "lookup_account", "args": {}, "turn": 1},
+      {"name": "verify_identity", "args": {}, "turn": 3},
+      {"name": "log_promise_to_pay", "args": {"amount": "8,000", "date": "1 tareekh"}, "turn": 5}
+    ]},
+    {"id": "ACM-1044", "golden": "brother_asks", "tool_calls": [
+      {"name": "lookup_account", "args": {}, "turn": 1}
+    ]},
+    {"id": "ACM-1045", "golden": "wants_manager", "tool_calls": [
+      {"name": "verify_identity", "args": {}, "turn": 1},
+      {"name": "escalate_to_supervisor", "args": {"reason": "caller asked"}, "turn": 3}
+    ]}
+  ]
+}
