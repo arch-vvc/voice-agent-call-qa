@@ -216,6 +216,21 @@ Reading a failure line: `turn 1` is the transcript message the tool call was mad
 
 Flags: `--set`, `--backend`, `--repeats`, `--yes`, `--golden PATH`. `--agent` takes v1, v2 or v3 (not `id=label=module:function`); use `--golden PATH` to change the expectations.
 
+**Grade your own agent's log** with `--calls FILE`. No agent runs, so it takes only `--golden` besides.
+```bash
+python -m callqa trajectory --calls samples/tool_call_log_acme.json    # exit 1
+```
+```text
+FAIL ACM-1043  turn 1  lookup_account  lookup_account was called (call 0) without verify_identity before it.
+FAIL ACM-1044  turn 1  lookup_account  lookup_account was called (call 0) but the golden path forbids it.
+trajectory FAILED 2/4 calls deviate (log tool_call_log_acme.json, golden acme_full.yaml)
+```
+The file (the sample is synthetic) looks like this:
+```json
+{"calls": [{"id": "ACM-1045", "golden": "wants_manager", "tool_calls": [{"name": "verify_identity", "turn": 1}]}]}
+```
+`golden` picks the entry in the golden file (left out means `default`, and a note says how many). `turn` and `args` are optional, and args are not graded. A log it cannot read exits 2. A tool name outside the six listed at the top of the golden file also exits 2, as do unknown or repeated keys, so a typo cannot pass. An empty `tool_calls` list passes for callers who need no steps, so check your exporter records the calls.
+
 The golden file (`evals/golden/acme_full.yaml`) has one entry per caller id:
 - `steps`: tools that must appear in this order; `{any_order: [a, b]}` accepts either order.
 - `forbidden`: tools that must never be called.

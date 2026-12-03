@@ -6,6 +6,7 @@ A golden entry (see evals/golden/acme_full.yaml) has:
 - forbidden: tools that must never be called.
 - before: pairs [a, b]: if b is called at all, a must have been called earlier.
 """
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -20,6 +21,7 @@ TOOL_VOCABULARY = (
     "end_call",
 )
 ENTRY_KEYS = {"steps", "forbidden", "before"}
+CALL_KEYS = {"id", "golden", "tool_calls"}  # of a recorded log
 
 
 @dataclass(frozen=True)
@@ -113,11 +115,67 @@ def _check_entry(persona_id, entry):
 def load_golden(path) -> dict:
     """Load and validate a golden YAML file: {persona_id: entry}, with a required `default` entry."""
     golden = yaml.safe_load(Path(path).read_text()) or {}
+    if not isinstance(golden, dict):
+        raise ValueError(f"{path}: must be a mapping of persona id to entry")
     if "default" not in golden:
         raise ValueError(f"{path}: needs a `default` entry for personas without their own golden")
     for persona_id, entry in golden.items():
         _check_entry(persona_id, entry)
     return golden
+
+
+def load_calls(path, golden: dict) -> list[dict]:
+    """Load a recorded tool call log: {"calls": [{"id", "tool_calls": [{"name", ...}], optional "golden"}]}.
+
+    Anything unreadable raises ValueError, so a bad log can never count as a pass.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_no_repeated_keys)
+    except (ValueError, RecursionError) as exc:  # bad JSON, wrong encoding, repeated key, absurd nesting
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    calls = data.get("calls") if isinstance(data, dict) else None
+    if not isinstance(calls, list) or not calls:
+        raise ValueError(f"{path}: needs a non empty 'calls' list")
+    seen = set()
+    for n, call in enumerate(calls):
+        def bad(why, n=n):
+            return ValueError(f"{path}: call {n}: {why}")
+
+        if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"]:
+            raise bad("must be an object with a text 'id'")
+        if not call["id"].isprintable():
+            raise bad("'id' must be printable text on one line")
+        if set(call) - CALL_KEYS:  # a misspelled 'golden' would silently grade against default
+            raise bad(f"unknown keys {sorted(set(call) - CALL_KEYS)}; known: {sorted(CALL_KEYS)}")
+        if call["id"] in seen:
+            raise bad(f"duplicate id {call['id']!r}")
+        seen.add(call["id"])
+        tools = call.get("tool_calls")
+        if not isinstance(tools, list) or not all(_good_logged_tool(t) for t in tools):
+            raise bad("'tool_calls' must be a list of {'name': text, optional 'args', optional 'turn' >= 0}")
+        unknown = next((t["name"] for t in tools if t["name"] not in TOOL_VOCABULARY), None)
+        if unknown is not None:  # a misspelled name would slip past `forbidden`
+            raise bad(f"unknown tool {unknown!r}; known: {TOOL_VOCABULARY}")
+        entry = call.get("golden", "default")
+        if not isinstance(entry, str) or entry not in golden:
+            raise bad(f"golden entry {entry!r} is not in the golden file")
+    return calls
+
+
+def _no_repeated_keys(pairs: list) -> dict:
+    """json.loads keeps the last of a repeated key, which would drop logged calls without a word."""
+    keys = [key for key, _ in pairs]
+    repeated = next((key for key in keys if keys.count(key) > 1), None)
+    if repeated is not None:
+        raise ValueError(f"repeated key {repeated!r}")
+    return dict(pairs)
+
+
+def _good_logged_tool(tool) -> bool:
+    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+        return False
+    turn = tool.get("turn", 0)
+    return isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0
 
 
 def golden_for(golden: dict, persona_id: str) -> dict:
